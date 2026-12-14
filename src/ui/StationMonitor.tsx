@@ -1,0 +1,519 @@
+import { useMemo } from 'react';
+import { KMRT_NORTH_6_NETWORK } from '../data/network';
+import { SCENARIOS } from '../data/scenarios';
+import { useGameStore } from '../store/useGameStore';
+import { formatSimTime, getDayPeriodAtSec } from './formatters';
+
+const MAX_CORRIDOR_KM = 20.8; // R10 (0.0) .. RK1 (20.8)
+
+/**
+ * Converts kmFromOrigin (0.0 at R10 South .. 20.8 at RK1 North) to vertical top percentage
+ * so RK1 (North, 20.8km) sits at top (4%) and R10 (South, 0.0km) sits at bottom (96%).
+ * Uses slight visual spacing blend (65% true km + 35% even station index) or pure linear km:
+ * let's use pure linear km mapped to [6%, 94%] and double-check minimum spacing:
+ * R19(12.3)->R17(9.6)=2.7km (11.4%), R17(9.6)->R16(7.9)=1.7km (7.2% ~ 38px on 530px track!).
+ * On a 560px tall schematic, 7.2% is ~40px, plenty of room, OR even better: piecewise linear
+ * through station row centers so EVERY station card aligns 100% pixel-accurately with its km node on the rail track!
+ */
+const STATION_NORTH_TO_SOUTH = [...KMRT_NORTH_6_NETWORK.stations].sort(
+  (a, b) => b.kmFromOrigin - a.kmFromOrigin,
+);
+
+// Evenly spaced vertical slots (North-to-South: RK1 index 0 -> R10 index 5) for crisp card alignment,
+// with piecewise-linear km interpolation between adjacent stations so moving train dots match every station node 100%!
+function kmToVerticalPct(km: number): number {
+  const n = STATION_NORTH_TO_SOUTH.length; // 6
+  const topPad = 7;
+  const bottomPad = 93;
+  const slotPct = (idx: number) => topPad + (idx / (n - 1)) * (bottomPad - topPad);
+
+  if (km >= STATION_NORTH_TO_SOUTH[0].kmFromOrigin) {
+    // Above RK1 (e.g. deadhead from North Depot R24)
+    const extra = Math.min(1, (km - MAX_CORRIDOR_KM) / 4);
+    return Math.max(2, slotPct(0) - extra * 4.5);
+  }
+  if (km <= STATION_NORTH_TO_SOUTH[n - 1].kmFromOrigin) {
+    return slotPct(n - 1);
+  }
+
+  for (let i = 0; i < n - 1; i++) {
+    const northSt = STATION_NORTH_TO_SOUTH[i];
+    const southSt = STATION_NORTH_TO_SOUTH[i + 1];
+    if (km <= northSt.kmFromOrigin && km >= southSt.kmFromOrigin) {
+      const span = northSt.kmFromOrigin - southSt.kmFromOrigin || 1;
+      const ratio = (northSt.kmFromOrigin - km) / span;
+      return slotPct(i) + ratio * (slotPct(i + 1) - slotPct(i));
+    }
+  }
+  return 50;
+}
+
+export function StationMonitor() {
+  const scenarioId = useGameStore((s) => s.scenarioId);
+  const plan = useGameStore((s) => s.plan);
+  const stagingUi = useGameStore((s) => s.stagingUi);
+  const report = useGameStore((s) => s.report);
+  const currentTimeSec = useGameStore((s) => s.currentTimeSec);
+
+  const scenario = SCENARIOS[scenarioId];
+  const concertEvent = scenario.events[0] ?? null;
+  const eventSla = report?.eventSlaResults[0] ?? null;
+  const currentPeriod = getDayPeriodAtSec(currentTimeSec);
+
+  const shortTurnRule = plan.shortTurnRules.find(
+    (r) => r.originStationId === 'R10' && r.turnbackStationId === 'R19',
+  );
+  const isShortTurnActiveNow = Boolean(
+    shortTurnRule?.enabled && shortTurnRule.activePeriods.includes(currentPeriod.id),
+  );
+
+  // Interpolate active trains & station queues at currentTimeSec
+  const liveFrame = useMemo(() => {
+    const snaps = report?.timelineSnapshots;
+    if (!snaps || snaps.length === 0) {
+      return null;
+    }
+    let lo = 0;
+    let hi = snaps.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (snaps[mid].timeSec <= currentTimeSec) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    const snapA = snaps[lo];
+    const snapB = snaps[Math.min(snaps.length - 1, lo + 1)];
+    const span = snapB.timeSec - snapA.timeSec;
+    const alpha = span > 0 ? Math.max(0, Math.min(1, (currentTimeSec - snapA.timeSec) / span)) : 0;
+
+    const nextTrainMap = new Map(snapB.activeTrains.map((t) => [t.tripId, t]));
+    const trains = snapA.activeTrains.map((t) => {
+      const next = nextTrainMap.get(t.tripId);
+      const kmPosition =
+        next && next.direction === t.direction
+          ? t.kmPosition + alpha * (next.kmPosition - t.kmPosition)
+          : t.kmPosition;
+      return {
+        ...t,
+        kmPosition,
+      };
+    });
+
+    return {
+      trains,
+      stationQueues: snapA.stationQueues,
+    };
+  }, [report, currentTimeSec]);
+
+  const r19Queues = liveFrame?.stationQueues['R17'];
+  const liveEventSouth = r19Queues?.eventSouth ?? 0;
+  const liveEventNorth = r19Queues?.eventNorth ?? 0;
+  const liveEventRemaining = liveEventSouth + liveEventNorth;
+
+  const totalConcertMrtRiders = concertEvent
+    ? Math.round(concertEvent.attendanceTotal * concertEvent.mrtModalSplit)
+    : 0;
+
+  const elapsedConcertMin =
+    concertEvent && currentTimeSec >= concertEvent.dispersalStartSec
+      ? (currentTimeSec - concertEvent.dispersalStartSec) / 60
+      : 0;
+
+  const r19StagedCount = stagingUi.R19_POCKET.stagedCount;
+  const r24StagedCount = stagingUi.NORTH_DEPOT_R24.stagedCount;
+  const r19InPocketNow =
+    r19StagedCount > 0 &&
+    currentTimeSec >= stagingUi.R19_POCKET.stagingWindowStartSec &&
+    currentTimeSec < stagingUi.R19_POCKET.releaseTimeSec;
+  const r24InDepotNow =
+    r24StagedCount > 0 &&
+    currentTimeSec >= stagingUi.NORTH_DEPOT_R24.stagingWindowStartSec &&
+    currentTimeSec < stagingUi.NORTH_DEPOT_R24.releaseTimeSec;
+
+  return (
+    <section className="rounded-2xl bg-slate-900/85 border border-slate-800 p-3.5 space-y-3 shadow-lg">
+      {/* Header & Legend */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2.5">
+        <div>
+          <h2 className="text-sm font-bold tracking-wide text-slate-100 flex items-center gap-2">
+            <span>📡 北段走廊即時路網與月台監控</span>
+            <span className="text-[11px] font-mono tabular-nums px-2 py-0.5 rounded bg-slate-800 text-emerald-300 border border-slate-700">
+              線上列車 {liveFrame?.trains.length ?? 0} 列
+            </span>
+          </h2>
+          <p className="text-[11px] text-slate-400">
+            R10 美麗島（0.0 km）↔ RK1 岡山車站（20.8 km）＋ R24 北機廠轉換軌
+          </p>
+        </div>
+
+        {/* Train Load Color Legend */}
+        <div className="flex flex-wrap items-center gap-2 text-[10px] font-mono">
+          <span className="inline-flex items-center gap-1 text-emerald-300">
+            <i className="w-2 h-2 rounded-full bg-emerald-400 inline-block" /> &lt;70% 舒適
+          </span>
+          <span className="inline-flex items-center gap-1 text-amber-300">
+            <i className="w-2 h-2 rounded-full bg-amber-400 inline-block" /> 70-100% 擁擠
+          </span>
+          <span className="inline-flex items-center gap-1 text-rose-300">
+            <i className="w-2 h-2 rounded-full bg-rose-500 inline-block" /> &gt;100% 滿載
+          </span>
+          <span className="inline-flex items-center gap-1 text-cyan-300">
+            <i className="w-2 h-2 rounded-full border border-dashed border-cyan-400 inline-block" /> 迴送
+          </span>
+        </div>
+      </div>
+
+      {/* R24 North Depot Staging Spur Telemetry Banner */}
+      <div className="rounded-xl bg-slate-950/80 border border-slate-800/90 px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <span className="text-[11px] font-mono font-bold px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
+            R24 北機廠轉換軌
+          </span>
+          <span className="text-xs text-slate-300">
+            連通 R19 北側（空車迴送 10 分鐘 / 6.0 km）
+          </span>
+        </div>
+        <div className="flex items-center gap-2 text-[11px] font-mono tabular-nums">
+          <span
+            className={`px-2 py-0.5 rounded border ${
+              r24StagedCount > 0
+                ? r24InDepotNow
+                  ? 'bg-amber-500/20 text-amber-300 border-amber-400/50'
+                  : 'bg-cyan-500/15 text-cyan-300 border-cyan-400/40'
+                : 'bg-slate-900 text-slate-400 border-slate-800'
+            }`}
+          >
+            儲車配置 {r24StagedCount}/3 列
+            {r24StagedCount > 0 &&
+              `（${formatSimTime(stagingUi.NORTH_DEPOT_R24.releaseTimeSec, false)} 發車）`}
+          </span>
+        </div>
+      </div>
+
+      {/* R17 Concert Dispersal Queue Countdown Bar (Exam 3 / Event scenarios) */}
+      {concertEvent && (
+        <div className="rounded-xl bg-gradient-to-br from-rose-950/60 via-slate-950 to-slate-900 border border-rose-500/40 p-3 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="flex items-center gap-1.5">
+                <span className="text-[11px] font-mono font-bold px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-400/40">
+                  R17 世運散場管制池
+                </span>
+                <span className="text-xs font-bold text-slate-100">{concertEvent.name}</span>
+              </div>
+              <p className="text-[11px] text-slate-400 font-mono tabular-nums mt-0.5">
+                總散場捷運客 {totalConcertMrtRiders.toLocaleString()} 人（南下 80% / 北上 20%）·{' '}
+                {formatSimTime(concertEvent.dispersalStartSec, false)} 啟動湧入
+              </p>
+            </div>
+
+            {eventSla && (
+              <div className="text-right font-mono tabular-nums">
+                <span
+                  className={`inline-block text-xs font-bold px-2.5 py-0.5 rounded border ${
+                    eventSla.grade === 'GOLD'
+                      ? 'bg-amber-400/20 text-amber-300 border-amber-400/60'
+                      : eventSla.grade === 'PASS'
+                        ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/50'
+                        : 'bg-rose-500/25 text-rose-300 border-rose-400/60'
+                  }`}
+                >
+                  {eventSla.grade === 'GOLD'
+                    ? `🥇 金牌清場 ${eventSla.clearDurationMin.toFixed(1)}m (≤70m)`
+                    : eventSla.grade === 'PASS'
+                      ? `🥈 合格清場 ${eventSla.clearDurationMin.toFixed(1)}m (≤105m)`
+                      : `❌ 疏運失敗 ${eventSla.clearDurationMin.toFixed(1)}m`}
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* Live Southbound & Northbound Dispersal Queue Bars */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] font-mono tabular-nums">
+            <div className="bg-slate-900/90 rounded-lg p-2 border border-slate-800">
+              <div className="flex justify-between text-slate-300 mb-1">
+                <span>▼ 南下排隊池（主戰場）</span>
+                <strong className="text-rose-300">{liveEventSouth.toLocaleString()} 人待疏運</strong>
+              </div>
+              <div className="h-2 rounded-full bg-slate-800 overflow-hidden">
+                <div
+                  className="h-full bg-rose-500 transition-all duration-150"
+                  style={{
+                    width: `${Math.min(
+                      100,
+                      (liveEventSouth / Math.max(1, totalConcertMrtRiders * 0.8)) * 100,
+                    )}%`,
+                  }}
+                />
+              </div>
+            </div>
+
+            <div className="bg-slate-900/90 rounded-lg p-2 border border-slate-800">
+              <div className="flex justify-between text-slate-300 mb-1">
+                <span>▲ 北上排隊池（分流）</span>
+                <strong className="text-amber-300">{liveEventNorth.toLocaleString()} 人待疏運</strong>
+              </div>
+              <div className="h-2 rounded-full bg-slate-800 overflow-hidden">
+                <div
+                  className="h-full bg-amber-400 transition-all duration-150"
+                  style={{
+                    width: `${Math.min(
+                      100,
+                      (liveEventNorth / Math.max(1, totalConcertMrtRiders * 0.2)) * 100,
+                    )}%`,
+                  }}
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* SLA Countdown Progress Bar (0 .. 120 min with 70m Gold & 105m Pass markers) */}
+          <div className="space-y-1">
+            <div className="flex justify-between text-[10px] font-mono tabular-nums text-slate-400">
+              <span>
+                即時散場計時：
+                <strong className="text-slate-200 ml-1">
+                  {currentTimeSec < concertEvent.dispersalStartSec
+                    ? '尚未散場'
+                    : liveEventRemaining === 0 && elapsedConcertMin > 5 && eventSla
+                      ? `已清空（${eventSla.clearDurationMin.toFixed(1)} 分鐘）`
+                      : `${elapsedConcertMin.toFixed(1)} 分鐘`}
+                </strong>
+              </span>
+              <span>🥇 金牌 ≤70m ｜ 🥈 合格 ≤105m</span>
+            </div>
+            <div className="relative h-2.5 rounded-full bg-slate-900 border border-slate-800 overflow-hidden">
+              {/* 70 min Gold marker (70/120 = 58.33%) */}
+              <div
+                className="absolute top-0 bottom-0 w-0.5 bg-amber-400 z-10"
+                style={{ left: `${(70 / 120) * 100}%` }}
+              />
+              {/* 105 min Pass marker (105/120 = 87.5%) */}
+              <div
+                className="absolute top-0 bottom-0 w-0.5 bg-emerald-400 z-10"
+                style={{ left: `${(105 / 120) * 100}%` }}
+              />
+              <div
+                className={`h-full transition-all duration-150 ${
+                  (eventSla ? Math.min(elapsedConcertMin, eventSla.clearDurationMin) : elapsedConcertMin) <=
+                  70
+                    ? 'bg-amber-400'
+                    : elapsedConcertMin <= 105
+                      ? 'bg-emerald-400'
+                      : 'bg-rose-500'
+                }`}
+                style={{
+                  width: `${Math.min(
+                    100,
+                    ((liveEventRemaining === 0 && elapsedConcertMin > 5 && eventSla
+                      ? eventSla.clearDurationMin
+                      : elapsedConcertMin) /
+                      120) *
+                      100,
+                  )}%`,
+                }}
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Vertical 6-Station Dual-Track Schematic + Station Telemetry Rows */}
+      <div className="relative grid grid-cols-12 gap-2 pt-1">
+        {/* Left 3 cols (or 76px fixed-feel): Dual Vertical Rail Tracks with Live Moving Train Dots */}
+        <div className="col-span-3 sm:col-span-2 relative min-h-[470px] rounded-xl bg-slate-950 border border-slate-800/90 py-2 select-none">
+          {/* Track Direction Headers */}
+          <div className="absolute top-1.5 inset-x-1 flex justify-around text-[9px] font-mono text-slate-400">
+            <span className="text-rose-300/90">▼南下</span>
+            <span className="text-emerald-300/90">▲北上</span>
+          </div>
+
+          {/* Dual Rail Lines */}
+          <div className="absolute top-[7%] bottom-[7%] left-[32%] w-0.5 bg-slate-700" />
+          <div className="absolute top-[7%] bottom-[7%] left-[68%] w-0.5 bg-slate-700" />
+
+          {/* R10-R19 Short-Turn Core Highlight Bracket */}
+          {isShortTurnActiveNow && (
+            <div
+              className="absolute left-[48%] w-1 rounded-full bg-amber-400/35"
+              style={{
+                top: `${kmToVerticalPct(12.3)}%`,
+                bottom: `${100 - kmToVerticalPct(0.0)}%`,
+              }}
+              title="R10↔R19 區間車加密核心走廊運作中"
+            />
+          )}
+
+          {/* Horizontal Station Cross-Ties */}
+          {STATION_NORTH_TO_SOUTH.map((st) => {
+            const topPct = kmToVerticalPct(st.kmFromOrigin);
+            return (
+              <div
+                key={st.stationId}
+                className="absolute inset-x-2 flex items-center justify-between pointer-events-none"
+                style={{ top: `${topPct}%`, transform: 'translateY(-50%)' }}
+              >
+                <div className="w-full h-px bg-slate-800" />
+                <span
+                  className={`absolute left-1/2 -translate-x-1/2 w-2.5 h-2.5 rounded-full border-2 ${
+                    st.turnback.canTurnback
+                      ? 'bg-slate-900 border-amber-400'
+                      : 'bg-slate-900 border-slate-500'
+                  }`}
+                />
+              </div>
+            );
+          })}
+
+          {/* Live Moving Train Dots */}
+          {liveFrame?.trains.map((train) => {
+            const topPct = kmToVerticalPct(train.kmPosition);
+            const isSouth = train.direction === 'SOUTHBOUND';
+            const leftPct = isSouth ? '32%' : '68%';
+
+            let dotStyle = 'bg-emerald-400 text-slate-950 border-emerald-200';
+            if (train.isDeadhead) {
+              dotStyle = 'bg-slate-900 text-cyan-300 border-dashed border-cyan-400';
+            } else if (train.loadRatio > 1.0) {
+              dotStyle = 'bg-rose-500 text-white border-rose-200 shadow-[0_0_8px_#f43f5e]';
+            } else if (train.loadRatio >= 0.7) {
+              dotStyle = 'bg-amber-400 text-slate-950 border-amber-200';
+            }
+
+            const tag =
+              train.serviceType === 'STAGED_EXTRA'
+                ? '加'
+                : train.serviceType === 'SHORT_TURN'
+                  ? '區'
+                  : '全';
+
+            return (
+              <div
+                key={train.tripId}
+                className={`absolute -translate-x-1/2 -translate-y-1/2 z-20 px-1 py-0.2 min-w-[20px] h-4 rounded-full border text-[9px] font-mono font-bold flex items-center justify-center transition-[top] duration-75 ${dotStyle}`}
+                style={{ top: `${topPct}%`, left: leftPct }}
+                title={`${train.tripId} (${train.serviceType}) · ${
+                  isSouth ? '南下' : '北上'
+                } · ${train.kmPosition.toFixed(1)}km · 載客 ${train.passengers}人 (${Math.round(
+                  train.loadRatio * 100,
+                )}%)`}
+              >
+                {tag}
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Right 9/10 cols: 6 Station Cards (North RK1 -> South R10) */}
+        <div className="col-span-9 sm:col-span-10 flex flex-col justify-between gap-2">
+          {STATION_NORTH_TO_SOUTH.map((st) => {
+            const q = liveFrame?.stationQueues[st.stationId];
+            const waitS = q?.waitingSouth ?? 0;
+            const waitN = q?.waitingNorth ?? 0;
+            const balked = q?.balkedTotal ?? 0;
+            const boarded = q?.boardedTotal ?? 0;
+
+            const isR19 = st.stationId === 'R19';
+            const isR17 = st.stationId === 'R17';
+            const isR10 = st.stationId === 'R10';
+            const isRK1 = st.stationId === 'RK1';
+
+            return (
+              <div
+                key={st.stationId}
+                className={`rounded-xl border px-3 py-2 transition ${
+                  isR17 && concertEvent
+                    ? 'bg-rose-950/25 border-rose-500/40'
+                    : balked > 0
+                      ? 'bg-slate-950/90 border-amber-500/40'
+                      : 'bg-slate-950/75 border-slate-800/90'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  {/* Station Code, Name, Km & Commercial Tier */}
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="px-1.5 py-0.5 rounded bg-rose-600/90 text-white font-mono text-xs font-bold">
+                      {st.stationId}
+                    </span>
+                    <span className="text-xs sm:text-sm font-bold text-slate-100">
+                      {st.name}
+                    </span>
+                    <span className="text-[11px] font-mono tabular-nums text-slate-400">
+                      {st.kmFromOrigin.toFixed(1)} km · 停靠 {st.baseDwellSec}s · {st.commercialTier}級商場
+                    </span>
+                  </div>
+
+                  {/* Pocket Track & Turnback Topology Badges */}
+                  <div className="flex flex-wrap items-center gap-1 text-[10px] font-mono">
+                    {isRK1 && (
+                      <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
+                        終點橫渡線 (折返 {st.turnback.turnbackTimeSec}s)
+                      </span>
+                    )}
+                    {isR19 && (
+                      <span
+                        className={`px-1.5 py-0.5 rounded border ${
+                          r19StagedCount >= 2
+                            ? 'bg-rose-500/20 text-rose-300 border-rose-400/50'
+                            : r19StagedCount === 1
+                              ? 'bg-amber-500/20 text-amber-300 border-amber-400/50'
+                              : isShortTurnActiveNow
+                                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-400/40'
+                                : 'bg-slate-800 text-slate-300 border-slate-700'
+                        }`}
+                      >
+                        袋型軌 {r19InPocketNow ? `待命 ${r19StagedCount}` : `預藏 ${r19StagedCount}`}/2股
+                        {isShortTurnActiveNow ? ' · 區間折返中' : ''}
+                      </span>
+                    )}
+                    {isR17 && (
+                      <span className="px-1.5 py-0.5 rounded bg-slate-900 text-amber-300/90 border border-amber-500/30">
+                        無袋型軌（真實配線）
+                      </span>
+                    )}
+                    {isR10 && (
+                      <span className="px-1.5 py-0.5 rounded bg-slate-800 text-emerald-300 border border-slate-700">
+                        袋型軌 2股 (折返 {st.turnback.turnbackTimeSec}s)
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Live Platform Queues Row */}
+                <div className="mt-1.5 grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono tabular-nums">
+                  <div className="flex items-center justify-between bg-slate-900/80 rounded px-2 py-1 border border-slate-800/80">
+                    <span className="text-slate-400">▼ 南下候車</span>
+                    <strong className={waitS > 250 ? 'text-amber-300' : 'text-slate-200'}>
+                      {isR10 ? '終點下車' : `${waitS} 人`}
+                    </strong>
+                  </div>
+
+                  <div className="flex items-center justify-between bg-slate-900/80 rounded px-2 py-1 border border-slate-800/80">
+                    <span className="text-slate-400">▲ 北上候車</span>
+                    <strong className={waitN > 250 ? 'text-amber-300' : 'text-slate-200'}>
+                      {isRK1 ? '終點下車' : `${waitN} 人`}
+                    </strong>
+                  </div>
+
+                  <div className="flex items-center justify-between bg-slate-900/80 rounded px-2 py-1 border border-slate-800/80">
+                    <span className="text-slate-400">累計上車</span>
+                    <span className="text-emerald-300">{boarded.toLocaleString()}</span>
+                  </div>
+
+                  <div className="flex items-center justify-between bg-slate-900/80 rounded px-2 py-1 border border-slate-800/80">
+                    <span className="text-slate-400">延誤棄乘</span>
+                    <strong className={balked > 0 ? 'text-rose-400' : 'text-slate-500'}>
+                      {balked.toLocaleString()} 人
+                    </strong>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </section>
+  );
+}
