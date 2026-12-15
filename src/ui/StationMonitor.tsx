@@ -1,10 +1,14 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { KMRT_NORTH_6_NETWORK } from '../data/network';
 import { SCENARIOS } from '../data/scenarios';
 import { useGameStore } from '../store/useGameStore';
 import { formatSimTime, getDayPeriodAtSec } from './formatters';
 
 const MAX_CORRIDOR_KM = 20.8; // R10 (0.0) .. RK1 (20.8)
+// 單側月台設計容納上限（約 1.2 列滿載人潮），超出部分由站外管制池依序放行
+const PLATFORM_DESIGN_CAP = 1200;
+// 站外管制池放行補位速率（人 / 模擬秒），列車載客離站後月台會於數十模擬秒內重新補滿
+const GATE_REFILL_PER_SIM_SEC = 14;
 
 /**
  * Converts kmFromOrigin (0.0 at R10 South .. 20.8 at RK1 North) to vertical top percentage
@@ -107,10 +111,181 @@ export function StationMonitor() {
     };
   }, [report, currentTimeSec]);
 
-  const r19Queues = liveFrame?.stationQueues['R17'];
-  const liveEventSouth = r19Queues?.eventSouth ?? 0;
-  const liveEventNorth = r19Queues?.eventNorth ?? 0;
+  const r17Queues = liveFrame?.stationQueues['R17'];
+  const liveEventSouth = r17Queues?.eventSouth ?? 0;
+  const liveEventNorth = r17Queues?.eventNorth ?? 0;
   const liveEventRemaining = liveEventSouth + liveEventNorth;
+
+  // 全線 6 站月台動態候車人數（視覺層：上車驟降與閃爍提示 + 散場站外管制池補位回升，不影響模擬引擎數學）
+  type StationAnimSlot = {
+    prevEventS: number;
+    prevEventN: number;
+    prevTotalS: number;
+    prevTotalN: number;
+    targetS: number;
+    targetN: number;
+    displayS: number;
+    displayN: number;
+    lastBoardedS: number;
+    lastBoardedN: number;
+    flashUntilS: number;
+    flashUntilN: number;
+  };
+  type StationAnimDisplay = {
+    displayS: number;
+    displayN: number;
+    flashS: number;
+    flashN: number;
+  };
+
+  const platformAnimRef = useRef<{
+    prevTimeSec: number;
+    stations: Record<string, StationAnimSlot>;
+  }>({
+    prevTimeSec: currentTimeSec,
+    stations: {},
+  });
+
+  const [stationAnimDisplay, setStationAnimDisplay] = useState<
+    Record<string, StationAnimDisplay>
+  >({});
+
+  useEffect(() => {
+    const store = platformAnimRef.current;
+    const dtSim = currentTimeSec - store.prevTimeSec;
+    const nowMs = performance.now();
+    const isJump = dtSim < 0 || dtSim > 120;
+
+    for (const st of STATION_NORTH_TO_SOUTH) {
+      const q = liveFrame?.stationQueues[st.stationId];
+      const waitS = q?.waitingSouth ?? 0;
+      const waitN = q?.waitingNorth ?? 0;
+      const eventS = q?.eventSouth ?? 0;
+      const eventN = q?.eventNorth ?? 0;
+      const totalS = waitS + eventS;
+      const totalN = waitN + eventN;
+      const capS = eventS > 0 ? Math.min(PLATFORM_DESIGN_CAP, totalS) : waitS;
+      const capN = eventN > 0 ? Math.min(PLATFORM_DESIGN_CAP, totalN) : waitN;
+
+      let slot = store.stations[st.stationId];
+      if (!slot || isJump) {
+        slot = {
+          prevEventS: eventS,
+          prevEventN: eventN,
+          prevTotalS: totalS,
+          prevTotalN: totalN,
+          targetS: capS,
+          targetN: capN,
+          displayS: capS,
+          displayN: capN,
+          lastBoardedS: 0,
+          lastBoardedN: 0,
+          flashUntilS: 0,
+          flashUntilN: 0,
+        };
+        store.stations[st.stationId] = slot;
+        continue;
+      }
+
+      if (dtSim > 0) {
+        // 南下方向
+        if (eventS > 0) {
+          const dropS = slot.prevEventS - eventS;
+          if (dropS > 80) {
+            slot.targetS = Math.max(0, Math.min(capS, slot.targetS - dropS));
+            slot.lastBoardedS = Math.round(dropS);
+            slot.flashUntilS = nowMs + 1400;
+          } else if (slot.targetS < capS) {
+            slot.targetS = Math.min(capS, slot.targetS + dtSim * GATE_REFILL_PER_SIM_SEC);
+          }
+          slot.targetS = Math.min(capS, slot.targetS);
+        } else {
+          const dropS = slot.prevTotalS - totalS;
+          if (dropS >= 15) {
+            slot.lastBoardedS = Math.round(dropS);
+            slot.flashUntilS = nowMs + 1200;
+          }
+          slot.targetS = capS;
+        }
+
+        // 北上方向
+        if (eventN > 0) {
+          const dropN = slot.prevEventN - eventN;
+          if (dropN > 80) {
+            slot.targetN = Math.max(0, Math.min(capN, slot.targetN - dropN));
+            slot.lastBoardedN = Math.round(dropN);
+            slot.flashUntilN = nowMs + 1400;
+          } else if (slot.targetN < capN) {
+            slot.targetN = Math.min(capN, slot.targetN + dtSim * GATE_REFILL_PER_SIM_SEC);
+          }
+          slot.targetN = Math.min(capN, slot.targetN);
+        } else {
+          const dropN = slot.prevTotalN - totalN;
+          if (dropN >= 15) {
+            slot.lastBoardedN = Math.round(dropN);
+            slot.flashUntilN = nowMs + 1200;
+          }
+          slot.targetN = capN;
+        }
+      } else {
+        slot.targetS = Math.min(capS, slot.targetS);
+        slot.targetN = Math.min(capN, slot.targetN);
+      }
+
+      slot.prevEventS = eventS;
+      slot.prevEventN = eventN;
+      slot.prevTotalS = totalS;
+      slot.prevTotalN = totalN;
+    }
+
+    store.prevTimeSec = currentTimeSec;
+
+    let rafId = 0;
+    const step = () => {
+      const t = performance.now();
+      let needsMore = false;
+      const nextDisplay: Record<string, StationAnimDisplay> = {};
+
+      for (const st of STATION_NORTH_TO_SOUTH) {
+        const slot = store.stations[st.stationId];
+        if (!slot) continue;
+
+        const diffS = slot.targetS - slot.displayS;
+        const diffN = slot.targetN - slot.displayN;
+        slot.displayS = Math.abs(diffS) <= 0.8 ? slot.targetS : slot.displayS + diffS * 0.28;
+        slot.displayN = Math.abs(diffN) <= 0.8 ? slot.targetN : slot.displayN + diffN * 0.28;
+
+        const flashS = t < slot.flashUntilS ? slot.lastBoardedS : 0;
+        const flashN = t < slot.flashUntilN ? slot.lastBoardedN : 0;
+
+        if (
+          Math.abs(slot.targetS - slot.displayS) > 0.8 ||
+          Math.abs(slot.targetN - slot.displayN) > 0.8 ||
+          flashS > 0 ||
+          flashN > 0
+        ) {
+          needsMore = true;
+        }
+
+        nextDisplay[st.stationId] = {
+          displayS: Math.round(slot.displayS),
+          displayN: Math.round(slot.displayN),
+          flashS,
+          flashN,
+        };
+      }
+
+      setStationAnimDisplay(nextDisplay);
+      if (needsMore) {
+        rafId = window.requestAnimationFrame(step);
+      }
+    };
+
+    step();
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+    };
+  }, [currentTimeSec, liveFrame]);
 
   const totalConcertMrtRiders = concertEvent
     ? Math.round(concertEvent.attendanceTotal * concertEvent.mrtModalSplit)
@@ -422,19 +597,20 @@ export function StationMonitor() {
             const balked = q?.balkedTotal ?? 0;
             const boarded = q?.boardedTotal ?? 0;
 
-            // 單側月台安全容納上限（約 1.2 列滿載人潮），超出部分由站外管制池依序放行
-            const PLATFORM_DESIGN_CAP = 1200;
-            const totalS = waitS + eventS;
-            const totalN = waitN + eventN;
-            const displayWaitS = eventS > 0 ? Math.min(PLATFORM_DESIGN_CAP, totalS) : waitS;
-            const displayWaitN = eventN > 0 ? Math.min(PLATFORM_DESIGN_CAP, totalN) : waitN;
-            const isSouthPlatformFull = eventS > 0 && totalS >= PLATFORM_DESIGN_CAP;
-            const isNorthPlatformFull = eventN > 0 && totalN >= PLATFORM_DESIGN_CAP;
-
             const isR19 = st.stationId === 'R19';
             const isR17 = st.stationId === 'R17';
             const isR10 = st.stationId === 'R10';
             const isRK1 = st.stationId === 'RK1';
+
+            const anim = stationAnimDisplay[st.stationId];
+            const displayWaitS = anim ? anim.displayS : waitS;
+            const displayWaitN = anim ? anim.displayN : waitN;
+            const flashBoardedS = anim?.flashS ?? 0;
+            const flashBoardedN = anim?.flashN ?? 0;
+            const isSouthPlatformFull =
+              eventS > 0 && displayWaitS >= PLATFORM_DESIGN_CAP - 5;
+            const isNorthPlatformFull =
+              eventN > 0 && displayWaitN >= PLATFORM_DESIGN_CAP - 5;
 
             return (
               <div
@@ -512,21 +688,28 @@ export function StationMonitor() {
                     }
                   >
                     <span className="text-slate-400">▼ 南下候車</span>
-                    <strong
-                      className={
-                        isSouthPlatformFull
-                          ? 'text-rose-300'
-                          : displayWaitS > 250
-                            ? 'text-amber-300'
-                            : 'text-slate-200'
-                      }
-                    >
-                      {isR10
-                        ? '終點下車'
-                        : isSouthPlatformFull
-                          ? `${displayWaitS.toLocaleString()} 人 (滿)`
-                          : `${displayWaitS.toLocaleString()} 人`}
-                    </strong>
+                    <span className="flex items-center gap-1">
+                      {flashBoardedS > 0 && (
+                        <span className="text-[10px] font-bold text-emerald-400 animate-pulse">
+                          -{flashBoardedS}
+                        </span>
+                      )}
+                      <strong
+                        className={
+                          isSouthPlatformFull
+                            ? 'text-rose-300'
+                            : displayWaitS > 250
+                              ? 'text-amber-300'
+                              : 'text-slate-200'
+                        }
+                      >
+                        {isR10
+                          ? '終點下車'
+                          : isSouthPlatformFull
+                            ? `${displayWaitS.toLocaleString()} 人 (滿)`
+                            : `${displayWaitS.toLocaleString()} 人`}
+                      </strong>
+                    </span>
                   </div>
 
                   <div
@@ -542,21 +725,28 @@ export function StationMonitor() {
                     }
                   >
                     <span className="text-slate-400">▲ 北上候車</span>
-                    <strong
-                      className={
-                        isNorthPlatformFull
-                          ? 'text-rose-300'
-                          : displayWaitN > 250
-                            ? 'text-amber-300'
-                            : 'text-slate-200'
-                      }
-                    >
-                      {isRK1
-                        ? '終點下車'
-                        : isNorthPlatformFull
-                          ? `${displayWaitN.toLocaleString()} 人 (滿)`
-                          : `${displayWaitN.toLocaleString()} 人`}
-                    </strong>
+                    <span className="flex items-center gap-1">
+                      {flashBoardedN > 0 && (
+                        <span className="text-[10px] font-bold text-emerald-400 animate-pulse">
+                          -{flashBoardedN}
+                        </span>
+                      )}
+                      <strong
+                        className={
+                          isNorthPlatformFull
+                            ? 'text-rose-300'
+                            : displayWaitN > 250
+                              ? 'text-amber-300'
+                              : 'text-slate-200'
+                        }
+                      >
+                        {isRK1
+                          ? '終點下車'
+                          : isNorthPlatformFull
+                            ? `${displayWaitN.toLocaleString()} 人 (滿)`
+                            : `${displayWaitN.toLocaleString()} 人`}
+                      </strong>
+                    </span>
                   </div>
 
                   <div className="flex items-center justify-between bg-slate-900/80 rounded px-2 py-1 border border-slate-800/80">
