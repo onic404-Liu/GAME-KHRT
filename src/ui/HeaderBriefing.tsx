@@ -126,6 +126,12 @@ export function HeaderBriefing() {
                 <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
                   北段 6 站配線 v2.2
                 </span>
+                <span
+                  className="text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded bg-cyan-950/60 text-cyan-300 border border-cyan-500/35"
+                  title={`建置版本 v${__APP_VERSION__} (${__GIT_SHA__}) · 建置時間 ${__BUILD_TIME__} (UTC+8)`}
+                >
+                  v{__APP_VERSION__} ({__GIT_SHA__}) · 更新 {__BUILD_TIME__}
+                </span>
               </div>
               <p className="text-[11px] text-slate-400">
                 獨立軌道排班調度模擬（原創 IP・非官方作品）｜可用車隊{' '}

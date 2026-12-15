@@ -331,13 +331,13 @@ export function StationMonitor() {
           </div>
 
           {/* Dual Rail Lines */}
-          <div className="absolute top-[7%] bottom-[7%] left-[32%] w-0.5 bg-slate-700" />
-          <div className="absolute top-[7%] bottom-[7%] left-[68%] w-0.5 bg-slate-700" />
+          <div className="absolute top-[7%] bottom-[7%] left-[26%] w-0.5 bg-slate-700" />
+          <div className="absolute top-[7%] bottom-[7%] left-[74%] w-0.5 bg-slate-700" />
 
           {/* R10-R19 Short-Turn Core Highlight Bracket */}
           {isShortTurnActiveNow && (
             <div
-              className="absolute left-[48%] w-1 rounded-full bg-amber-400/35"
+              className="absolute left-1/2 -translate-x-1/2 w-1 rounded-full bg-amber-400/35 z-0"
               style={{
                 top: `${kmToVerticalPct(12.3)}%`,
                 bottom: `${100 - kmToVerticalPct(0.0)}%`,
@@ -346,9 +346,15 @@ export function StationMonitor() {
             />
           )}
 
-          {/* Horizontal Station Cross-Ties */}
+          {/* Horizontal Station Cross-Ties & Station Code Badges */}
           {STATION_NORTH_TO_SOUTH.map((st) => {
             const topPct = kmToVerticalPct(st.kmFromOrigin);
+            const isConcertStation = Boolean(concertEvent && st.stationId === 'R17');
+            const badgeTone = st.turnback.canTurnback
+              ? 'bg-slate-900 border-amber-400 text-amber-300'
+              : isConcertStation
+                ? 'bg-rose-950 border-rose-400 text-rose-200'
+                : 'bg-slate-900 border-slate-500 text-slate-200';
             return (
               <div
                 key={st.stationId}
@@ -357,12 +363,11 @@ export function StationMonitor() {
               >
                 <div className="w-full h-px bg-slate-800" />
                 <span
-                  className={`absolute left-1/2 -translate-x-1/2 w-2.5 h-2.5 rounded-full border-2 ${
-                    st.turnback.canTurnback
-                      ? 'bg-slate-900 border-amber-400'
-                      : 'bg-slate-900 border-slate-500'
-                  }`}
-                />
+                  className={`absolute left-1/2 -translate-x-1/2 z-10 px-1 py-[1px] rounded border text-[9px] font-mono font-bold leading-none tracking-tight ${badgeTone}`}
+                  title={`${st.stationId} ${st.name}`}
+                >
+                  {st.stationId}
+                </span>
               </div>
             );
           })}
@@ -371,7 +376,7 @@ export function StationMonitor() {
           {liveFrame?.trains.map((train) => {
             const topPct = kmToVerticalPct(train.kmPosition);
             const isSouth = train.direction === 'SOUTHBOUND';
-            const leftPct = isSouth ? '32%' : '68%';
+            const leftPct = isSouth ? '26%' : '74%';
 
             let dotStyle = 'bg-emerald-400 text-slate-950 border-emerald-200';
             if (train.isDeadhead) {
@@ -412,8 +417,19 @@ export function StationMonitor() {
             const q = liveFrame?.stationQueues[st.stationId];
             const waitS = q?.waitingSouth ?? 0;
             const waitN = q?.waitingNorth ?? 0;
+            const eventS = q?.eventSouth ?? 0;
+            const eventN = q?.eventNorth ?? 0;
             const balked = q?.balkedTotal ?? 0;
             const boarded = q?.boardedTotal ?? 0;
+
+            // 單側月台安全容納上限（約 1.2 列滿載人潮），超出部分由站外管制池依序放行
+            const PLATFORM_DESIGN_CAP = 1200;
+            const totalS = waitS + eventS;
+            const totalN = waitN + eventN;
+            const displayWaitS = eventS > 0 ? Math.min(PLATFORM_DESIGN_CAP, totalS) : waitS;
+            const displayWaitN = eventN > 0 ? Math.min(PLATFORM_DESIGN_CAP, totalN) : waitN;
+            const isSouthPlatformFull = eventS > 0 && totalS >= PLATFORM_DESIGN_CAP;
+            const isNorthPlatformFull = eventN > 0 && totalN >= PLATFORM_DESIGN_CAP;
 
             const isR19 = st.stationId === 'R19';
             const isR17 = st.stationId === 'R17';
@@ -483,17 +499,63 @@ export function StationMonitor() {
 
                 {/* Live Platform Queues Row */}
                 <div className="mt-1.5 grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono tabular-nums">
-                  <div className="flex items-center justify-between bg-slate-900/80 rounded px-2 py-1 border border-slate-800/80">
+                  <div
+                    className={`flex items-center justify-between rounded px-2 py-1 border ${
+                      isSouthPlatformFull
+                        ? 'bg-rose-950/35 border-rose-500/45'
+                        : 'bg-slate-900/80 border-slate-800/80'
+                    }`}
+                    title={
+                      isSouthPlatformFull
+                        ? `南下月台設計容納 ${PLATFORM_DESIGN_CAP.toLocaleString()} 人已滿載（站外管制池尚餘 ${eventS.toLocaleString()} 人依序放行）`
+                        : undefined
+                    }
+                  >
                     <span className="text-slate-400">▼ 南下候車</span>
-                    <strong className={waitS > 250 ? 'text-amber-300' : 'text-slate-200'}>
-                      {isR10 ? '終點下車' : `${waitS} 人`}
+                    <strong
+                      className={
+                        isSouthPlatformFull
+                          ? 'text-rose-300'
+                          : displayWaitS > 250
+                            ? 'text-amber-300'
+                            : 'text-slate-200'
+                      }
+                    >
+                      {isR10
+                        ? '終點下車'
+                        : isSouthPlatformFull
+                          ? `${displayWaitS.toLocaleString()} 人 (滿)`
+                          : `${displayWaitS.toLocaleString()} 人`}
                     </strong>
                   </div>
 
-                  <div className="flex items-center justify-between bg-slate-900/80 rounded px-2 py-1 border border-slate-800/80">
+                  <div
+                    className={`flex items-center justify-between rounded px-2 py-1 border ${
+                      isNorthPlatformFull
+                        ? 'bg-rose-950/35 border-rose-500/45'
+                        : 'bg-slate-900/80 border-slate-800/80'
+                    }`}
+                    title={
+                      isNorthPlatformFull
+                        ? `北上月台設計容納 ${PLATFORM_DESIGN_CAP.toLocaleString()} 人已滿載（站外管制池尚餘 ${eventN.toLocaleString()} 人依序放行）`
+                        : undefined
+                    }
+                  >
                     <span className="text-slate-400">▲ 北上候車</span>
-                    <strong className={waitN > 250 ? 'text-amber-300' : 'text-slate-200'}>
-                      {isRK1 ? '終點下車' : `${waitN} 人`}
+                    <strong
+                      className={
+                        isNorthPlatformFull
+                          ? 'text-rose-300'
+                          : displayWaitN > 250
+                            ? 'text-amber-300'
+                            : 'text-slate-200'
+                      }
+                    >
+                      {isRK1
+                        ? '終點下車'
+                        : isNorthPlatformFull
+                          ? `${displayWaitN.toLocaleString()} 人 (滿)`
+                          : `${displayWaitN.toLocaleString()} 人`}
                     </strong>
                   </div>
 
